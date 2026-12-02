@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import unquote, urlparse
 
 import cloudinary
 import cloudinary.uploader
@@ -30,6 +31,36 @@ class MediaStorageError(Exception):
     pass
 
 
+def configure_cloudinary():
+    cloudinary_url = os.environ.get("CLOUDINARY_URL", "").strip()
+    if not cloudinary_url:
+        raise MediaStorageError(
+            "Falta configurar CLOUDINARY_URL en el entorno de la aplicación."
+        )
+
+    parsed = urlparse(cloudinary_url)
+    api_key = unquote(parsed.username or "")
+    api_secret = unquote(parsed.password or "")
+    cloud_name = unquote(parsed.hostname or "")
+    placeholders = ("<", ">", "api_key", "api_secret", "cloud_name", "your_")
+
+    if parsed.scheme != "cloudinary" or not api_key or not api_secret or not cloud_name:
+        raise MediaStorageError(
+            "CLOUDINARY_URL tiene un formato incompleto. Copia la API Environment Variable completa."
+        )
+    if any(marker in value.lower() for value in (api_key, api_secret, cloud_name) for marker in placeholders):
+        raise MediaStorageError(
+            "CLOUDINARY_URL todavía contiene valores de ejemplo. Usa las credenciales reales de Cloudinary."
+        )
+
+    cloudinary.config(
+        cloud_name=cloud_name,
+        api_key=api_key,
+        api_secret=api_secret,
+        secure=True,
+    )
+
+
 def validate_media_file(file_storage, media_type):
     if media_type not in MEDIA_OPTIONS:
         raise ValueError(f"Unsupported media type: {media_type}")
@@ -56,15 +87,11 @@ def validate_media_file(file_storage, media_type):
 
 def upload_media(file_storage, media_type):
     validate_media_file(file_storage, media_type)
-    if not os.environ.get("CLOUDINARY_URL"):
-        raise MediaStorageError(
-            "Falta configurar CLOUDINARY_URL en el entorno de la aplicación."
-        )
+    configure_cloudinary()
 
     options = MEDIA_OPTIONS[media_type]
     extension = Path(file_storage.filename).suffix.lower()
     upload_id = uuid4().hex
-    cloudinary.config(secure=True)
     try:
         result = cloudinary.uploader.upload(
             file_storage.stream,

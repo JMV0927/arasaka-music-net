@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from werkzeug.datastructures import FileStorage
 
-from media_storage import MAX_AUDIO_SIZE, MediaStorageError, upload_media, validate_media_file
+from media_storage import MAX_AUDIO_SIZE, MediaStorageError, configure_cloudinary, upload_media, validate_media_file
 
 
 class MediaStorageTests(unittest.TestCase):
@@ -49,12 +49,16 @@ class MediaStorageTests(unittest.TestCase):
     def test_upload_reports_incomplete_cloudinary_credentials(self):
         upload = self.create_upload("track.mp3")
         with patch.dict(os.environ, {"CLOUDINARY_URL": "cloudinary://test"}):
-            with patch(
-                "media_storage.cloudinary.uploader.upload",
-                side_effect=ValueError("Must supply api_key"),
-            ):
-                with self.assertRaisesRegex(MediaStorageError, "configuración de Cloudinary"):
-                    upload_media(upload, "audio")
+            with self.assertRaisesRegex(MediaStorageError, "formato incompleto"):
+                upload_media(upload, "audio")
+
+    def test_rejects_cloudinary_example_placeholders(self):
+        with patch.dict(
+            os.environ,
+            {"CLOUDINARY_URL": "cloudinary://<your_api_key>:<your_api_secret>@<cloud_name>"},
+        ):
+            with self.assertRaisesRegex(MediaStorageError, "valores de ejemplo"):
+                configure_cloudinary()
 
 
 if __name__ == "__main__":
