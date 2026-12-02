@@ -1,2 +1,5 @@
 Flask
 gunicorn
+psycopg[binary]>=3.2,<4
+python-dotenv>=1.0,<2
+cloudinary>=1.44,<2

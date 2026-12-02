@@ -1,13 +1,20 @@
-from flask import Flask, jsonify, render_template, request, redirect, url_for
 from contextlib import closing
-from pathlib import Path
 from functools import wraps
 import hmac
+import logging
 import os
 import secrets
-import sqlite3
 import datetime
-from flask import abort, session
+import sqlite3
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
+from psycopg import Error as PsycopgError
+from werkzeug.exceptions import RequestEntityTooLarge
+from db import connect_db, execute_query, init_db
+from media_storage import MAX_AUDIO_SIZE, MediaStorageError, delete_media, upload_media
 
 app = Flask(__name__)
 secret_key = os.environ.get("SECRET_KEY")
@@ -25,12 +32,10 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true",
+    MAX_CONTENT_LENGTH=MAX_AUDIO_SIZE + 6 * 1024 * 1024,
 )
 MODERATOR_PASSWORD = moderator_password
-DATABASE_PATH = Path(os.environ.get(
-    "DATABASE_PATH",
-    str(Path(__file__).resolve().parent / "arasaka_music.db"),
-))
+logger = logging.getLogger(__name__)
 
 
 def generate_csrf_token():
@@ -48,6 +53,14 @@ def validate_csrf_token():
         abort(400, description="Token de seguridad inválido.")
 
 
+def require_form_text(field_name, label):
+    value = request.form.get(field_name, "").strip()
+    if not value:
+        flash(f"{label} es obligatorio.", "error")
+        return None
+    return value
+
+
 def moderator_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
@@ -58,69 +71,45 @@ def moderator_required(view):
     return wrapped
 
 
-def init_db():
-    conn = sqlite3.connect(DATABASE_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS songs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT, artist TEXT, creator TEXT, genre TEXT,
-            genre_desc TEXT, release_date TEXT, duration TEXT,
-            artist_info TEXT, lyrics TEXT
-        )
-    """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS threads (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            song_id INTEGER,
-            author TEXT,
-            timestamp TEXT,
-            content TEXT,
-            upvotes INTEGER DEFAULT 0,
-            FOREIGN KEY(song_id) REFERENCES songs(id)
-        )
-    """)
-    cursor.execute("SELECT COUNT(*) FROM songs")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute("""
-            INSERT INTO songs (title, artist, creator, genre, genre_desc, release_date, duration, artist_info, lyrics)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            'Chippin In', 'SAMURAI (Refused)', 'Johnny Silverhand / Refused',
-            'Cyberpunk / Hard Rock', 'Subgénero de rock pesado con temáticas de rebelión anti-corporativa.',
-            '2077', '3:33', 'SAMURAI fue una famosa banda de chrome rock en Night City.',
-            'Can you feel it?\nCan you touch it?\nGet up, on your feet, yeah!\nChippin in!'
-        ))
-        cursor.execute("""
-            INSERT INTO threads (song_id, author, timestamp, content, upvotes)
-            VALUES (1, 'V_Cyber', '2026-11-10 14:32:05', 'Un clásico absoluto de Night City. La guitarra de Johnny suena increíble.', 5)
-        """)
-        conn.commit()
-    conn.close()
-
 init_db()
+
+
+def cleanup_uploaded_assets(assets):
+    failed_media = []
+    for media_type, public_id in assets:
+        try:
+            delete_media(public_id, media_type)
+        except MediaStorageError:
+            logger.exception("Could not clean up uploaded %s asset %s", media_type, public_id)
+            failed_media.append(media_type)
+    return failed_media
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_upload_too_large(_error):
+    flash("La subida supera el límite permitido: 20 MB para audio y 5 MB para carátula.", "error")
+    return redirect(url_for("index"))
+
 
 @app.route("/")
 def index():
     query = request.args.get("q", "").lower()
-    conn = sqlite3.connect(DATABASE_PATH)
-    cursor = conn.cursor()
-    
-    if query:
-        cursor.execute("SELECT * FROM songs WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ? OR LOWER(genre) LIKE ?", 
-                       (f"%{query}%", f"%{query}%", f"%{query}%"))
-    else:
-        cursor.execute("SELECT * FROM songs")
-    songs = cursor.fetchall()
+    with closing(connect_db()) as conn:
+        if query:
+            songs = execute_query(
+                conn,
+                "SELECT * FROM songs WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ? OR LOWER(genre) LIKE ?",
+                (f"%{query}%", f"%{query}%", f"%{query}%"),
+            ).fetchall()
+        else:
+            songs = execute_query(conn, "SELECT * FROM songs").fetchall()
 
-    cursor.execute("""
-        SELECT threads.id, threads.author, threads.timestamp, threads.content, threads.upvotes, songs.title, songs.artist 
-        FROM threads 
-        JOIN songs ON threads.song_id = songs.id 
-        ORDER BY threads.id DESC
-    """)
-    feed = cursor.fetchall()
-    conn.close()
+        feed = execute_query(conn, """
+            SELECT threads.id, threads.author, threads.timestamp, threads.content, threads.upvotes, songs.title, songs.artist
+            FROM threads
+            JOIN songs ON threads.song_id = songs.id
+            ORDER BY threads.id DESC
+        """).fetchall()
     
     return render_template(
         "index.html",
@@ -163,12 +152,25 @@ def moderator_logout():
 @moderator_required
 def moderator_delete_song(song_id):
     validate_csrf_token()
-    with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+    with closing(connect_db()) as conn:
+        song = execute_query(
+            conn,
+            "SELECT cover_public_id, audio_public_id FROM songs WHERE id = ?",
+            (song_id,),
+        ).fetchone()
+        if song is None:
+            abort(404)
         with conn:
-            conn.execute("DELETE FROM threads WHERE song_id = ?", (song_id,))
-            result = conn.execute("DELETE FROM songs WHERE id = ?", (song_id,))
-    if result.rowcount == 0:
-        abort(404)
+            execute_query(conn, "DELETE FROM threads WHERE song_id = ?", (song_id,))
+            execute_query(conn, "DELETE FROM songs WHERE id = ?", (song_id,))
+
+    failed_media = cleanup_uploaded_assets((("cover", song[0]), ("audio", song[1])))
+    if failed_media:
+        flash(
+            "La canción se eliminó, pero no se pudieron borrar todos sus archivos de Cloudinary. "
+            "Revisa los registros del servicio.",
+            "error",
+        )
     return redirect(url_for("index"))
 
 
@@ -176,24 +178,23 @@ def moderator_delete_song(song_id):
 @moderator_required
 def moderator_delete_thread(thread_id):
     validate_csrf_token()
-    with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+    with closing(connect_db()) as conn:
         with conn:
-            result = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
+            result = execute_query(conn, "DELETE FROM threads WHERE id = ?", (thread_id,))
     if result.rowcount == 0:
         abort(404)
     return redirect(url_for("index"))
 
 @app.route("/api/feed")
 def api_feed():
-    conn = sqlite3.connect(DATABASE_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT threads.id, threads.author, threads.timestamp, threads.content,
-               threads.upvotes, songs.title
-        FROM threads
-        JOIN songs ON threads.song_id = songs.id
-        ORDER BY threads.id DESC
-    """)
+    with closing(connect_db()) as conn:
+        rows = execute_query(conn, """
+            SELECT threads.id, threads.author, threads.timestamp, threads.content,
+                   threads.upvotes, songs.title
+            FROM threads
+            JOIN songs ON threads.song_id = songs.id
+            ORDER BY threads.id DESC
+        """).fetchall()
     feed = [
         {
             "id": row[0],
@@ -203,56 +204,98 @@ def api_feed():
             "upvotes": row[4],
             "song": row[5],
         }
-        for row in cursor.fetchall()
+        for row in rows
     ]
-    conn.close()
     return jsonify(feed)
 
 @app.route("/add_song", methods=["POST"])
 def add_song():
-    title = request.form.get("title")
-    artist = request.form.get("artist")
-    creator = request.form.get("creator")
-    genre = request.form.get("genre")
-    genre_desc = request.form.get("genre_desc")
-    release_date = request.form.get("release_date")
-    duration = request.form.get("duration")
-    artist_info = request.form.get("artist_info")
-    lyrics = request.form.get("lyrics")
+    validate_csrf_token()
+    title = require_form_text("title", "El nombre de la canción")
+    artist = require_form_text("artist", "El artista")
+    creator = require_form_text("creator", "El creador")
+    genre = require_form_text("genre", "El género")
+    release_date = require_form_text("release_date", "La fecha")
+    duration = require_form_text("duration", "La duración")
+    lyrics = require_form_text("lyrics", "La letra")
 
-    if title and artist:
-        conn = sqlite3.connect(DATABASE_PATH)
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO songs (title, artist, creator, genre, genre_desc, release_date, duration, artist_info, lyrics)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (title, artist, creator, genre, genre_desc, release_date, duration, artist_info, lyrics))
-        conn.commit()
-        conn.close()
+    if not all((title, artist, creator, genre, release_date, duration, lyrics)):
+        return redirect(url_for("index"))
+
+    genre_desc = request.form.get("genre_desc", "").strip()
+    artist_info = request.form.get("artist_info", "").strip()
+
+    cover_file = request.files.get("cover")
+    audio_file = request.files.get("audio")
+    uploaded_assets = []
+    with closing(connect_db()) as conn:
+        try:
+            cover = upload_media(cover_file, "cover") if cover_file and cover_file.filename else None
+            if cover:
+                uploaded_assets.append(("cover", cover["public_id"]))
+            audio = upload_media(audio_file, "audio") if audio_file and audio_file.filename else None
+            if audio:
+                uploaded_assets.append(("audio", audio["public_id"]))
+
+            with conn:
+                execute_query(conn, """
+                    INSERT INTO songs (
+                        title, artist, creator, genre, genre_desc, release_date, duration,
+                        artist_info, lyrics, cover_url, cover_public_id, audio_url, audio_public_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    title, artist, creator, genre, genre_desc, release_date, duration,
+                    artist_info, lyrics,
+                    cover["url"] if cover else None,
+                    cover["public_id"] if cover else None,
+                    audio["url"] if audio else None,
+                    audio["public_id"] if audio else None,
+                ))
+        except MediaStorageError as exc:
+            cleanup_uploaded_assets(uploaded_assets)
+            flash(str(exc), "error")
+            return redirect(url_for("index"))
+        except (sqlite3.Error, PsycopgError):
+            cleanup_uploaded_assets(uploaded_assets)
+            raise
+
+    flash("Canción agregada correctamente.", "success")
     return redirect(url_for("index"))
 
 @app.route("/post_thread/<int:song_id>", methods=["POST"])
 def post_thread(song_id):
-    author = request.form.get("author", "Netrunner_Anónimo")
-    content = request.form.get("content")
+    validate_csrf_token()
+    author = request.form.get("author", "Netrunner_Anónimo").strip()
+    content = request.form.get("content", "").strip()
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     if content and author:
-        conn = sqlite3.connect(DATABASE_PATH)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO threads (song_id, author, timestamp, content, upvotes) VALUES (?, ?, ?, ?, 0)",
-                       (song_id, author, timestamp, content))
-        conn.commit()
-        conn.close()
+        with closing(connect_db()) as conn:
+            song = execute_query(conn, "SELECT id FROM songs WHERE id = ?", (song_id,)).fetchone()
+            if song is None:
+                abort(404)
+            with conn:
+                execute_query(conn, """
+                    INSERT INTO threads (song_id, author, timestamp, content, upvotes)
+                    VALUES (?, ?, ?, ?, 0)
+                """, (song_id, author, timestamp, content))
+    else:
+        flash("El alias y el comentario son obligatorios.", "error")
     return redirect(url_for("index"))
 
-@app.route("/upvote/<int:thread_id>")
+@app.route("/upvote/<int:thread_id>", methods=["POST"])
 def upvote(thread_id):
-    conn = sqlite3.connect(DATABASE_PATH)
-    cursor = conn.cursor()
-    cursor.execute("UPDATE threads SET upvotes = upvotes + 1 WHERE id = ?", (thread_id,))
-    conn.commit()
-    conn.close()
+    validate_csrf_token()
+    with closing(connect_db()) as conn:
+        with conn:
+            result = execute_query(
+                conn,
+                "UPDATE threads SET upvotes = upvotes + 1 WHERE id = ?",
+                (thread_id,),
+            )
+    if result.rowcount == 0:
+        abort(404)
     return redirect(url_for("index"))
 
 if __name__ == "__main__":

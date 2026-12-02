@@ -28,6 +28,11 @@
     .card { background: var(--panel-bg); border-left: 4px solid var(--arasaka-red); padding: 15px; margin-bottom: 15px; }
     .song-title { font-size: 18px; color: #fff; font-weight: bold; }
     .meta { font-size: 11px; color: var(--arasaka-red); margin-bottom: 10px; }
+    .cover-art { display: block; max-width: 100%; max-height: 260px; margin: 10px auto; object-fit: contain; }
+    .song-audio { display: block; width: 100%; margin: 10px 0; }
+    .upload-hint { margin: 0 0 8px; color: var(--text-dim); font-size: 10px; line-height: 1.5; }
+    .flash-message { margin-bottom: 12px; padding: 10px; border: 1px solid var(--arasaka-red); font-size: 12px; }
+    .flash-message.success { border-color: #3a9d68; }
     .lyrics { background: #000; padding: 10px; font-size: 12px; color: #aaa; white-space: pre-line; border: 1px dashed #333; max-height: 120px; overflow-y: auto; }
     
     .thread-box { background: #08080a; border: 1px solid #222; padding: 8px; margin-top: 10px; font-size: 12px; }
@@ -117,6 +122,12 @@
       </div>
     </header>
 
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+      <p class="flash-message {{ category }}" role="status">{{ message }}</p>
+      {% endfor %}
+    {% endwith %}
+
     <!-- BUSCADOR -->
     <form class="search-bar" method="GET" action="/">
       <input type="text" name="q" value="{{ query }}" placeholder="Buscar artista, canción o género...">
@@ -131,6 +142,15 @@
         <div class="card">
           <div class="song-title">{{ song[1] }}</div>
           <div class="meta">ARTISTA: {{ song[2] }} // CREADOR: {{ song[3] }} // GÉNERO: {{ song[4] }}</div>
+          {% if song[10] %}
+          <img class="cover-art" src="{{ song[10] }}" alt="Carátula de {{ song[1] }}" loading="lazy">
+          {% endif %}
+          {% if song[12] %}
+          <audio class="song-audio" controls preload="none">
+            <source src="{{ song[12] }}">
+            Tu navegador no puede reproducir este audio.
+          </audio>
+          {% endif %}
           <p style="font-size: 12px; margin-bottom: 5px;"><strong>Descripción:</strong> {{ song[5] }}</p>
           <p style="font-size: 12px; margin-bottom: 8px;"><strong>Info Artista:</strong> {{ song[8] }}</p>
           <div class="lyrics">{{ song[9] }}</div>
@@ -146,6 +166,7 @@
             <div style="color: var(--arasaka-red); font-weight: bold; margin-bottom: 5px;">HILOS DE DISCUSIÓN</div>
             
             <form action="/post_thread/{{ song[0] }}" method="POST" style="display: flex; gap: 5px; margin-bottom: 8px;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="text" name="author" placeholder="Tu alias..." style="width: 30%; font-size: 11px;" required>
               <input type="text" name="content" placeholder="Comentar..." style="font-size: 11px;" required>
               <button type="submit" style="font-size: 10px; padding: 5px 10px;">POST</button>
@@ -164,7 +185,8 @@
           <p>¿Primera vez? Te guiamos paso a paso.</p>
           <button class="tutorial-launch" id="tutorial-launch" type="button" aria-haspopup="dialog">VER CÓMO AGREGAR UNA CANCIÓN</button>
         </div>
-        <form id="song-form" action="/add_song" method="POST">
+        <form id="song-form" action="/add_song" method="POST" enctype="multipart/form-data">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input id="song-title" type="text" name="title" placeholder="Canción *" aria-label="Canción (obligatorio)" style="margin-bottom: 8px; font-size: 11px;" required>
           <input id="song-artist" type="text" name="artist" placeholder="Artista *" aria-label="Artista (obligatorio)" style="margin-bottom: 8px; font-size: 11px;" required>
           <input id="song-creator" type="text" name="creator" placeholder="Creador *" aria-label="Creador (obligatorio)" style="margin-bottom: 8px; font-size: 11px;" required>
@@ -174,6 +196,10 @@
           <input id="song-duration" type="text" name="duration" placeholder="Duración *" aria-label="Duración (obligatorio)" style="margin-bottom: 8px; font-size: 11px;" required>
           <textarea id="song-artist-info" name="artist_info" placeholder="Info artista (opcional)..." aria-label="Información del artista (opcional)" rows="2" style="margin-bottom: 8px; font-size: 11px;"></textarea>
           <textarea id="song-lyrics" name="lyrics" placeholder="Letra *" aria-label="Letra (obligatorio)" rows="3" style="margin-bottom: 8px; font-size: 11px;" required></textarea>
+          <label for="song-cover" class="upload-hint">Carátula opcional (JPG, PNG o WebP; máximo 5 MB)</label>
+          <input id="song-cover" type="file" name="cover" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" style="margin-bottom: 8px; font-size: 10px;">
+          <label for="song-audio" class="upload-hint">Audio opcional (MP3, M4A, OGG o WAV; máximo 20 MB)</label>
+          <input id="song-audio" type="file" name="audio" accept=".mp3,.m4a,.ogg,.wav,audio/mpeg,audio/mp4,audio/ogg,audio/wav" style="margin-bottom: 8px; font-size: 10px;">
           <button id="save-song-button" type="submit" style="width: 100%; font-size: 11px;">GUARDAR</button>
         </form>
 
@@ -185,7 +211,10 @@
             <div style="font-size: 11px; margin: 2px 0;">{{ post[3] }}</div>
             <div style="display: flex; justify-content: space-between; align-items: center; font-size: 9px; color: var(--text-dim);">
               <span>♫ {{ post[5] }}</span>
-              <a href="/upvote/{{ post[0] }}" style="color: var(--arasaka-red); text-decoration: none;">▲ [{{ post[4] }}]</a>
+              <form action="/upvote/{{ post[0] }}" method="POST">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" style="padding: 2px 5px; font-size: 9px;">▲ [{{ post[4] }}]</button>
+              </form>
             </div>
             {% if is_moderator %}
             <form class="moderator-action" action="{{ url_for('moderator_delete_thread', thread_id=post[0]) }}" method="POST" onsubmit="return confirm('¿Eliminar esta publicación?');">
@@ -277,7 +306,7 @@
       {
         selector: "#song-genre-desc",
         title: "Agrega detalles opcionales",
-        description: "La descripción del género y la información del artista son opcionales. Añade solo datos útiles y relacionados con esa canción o artista."
+        description: "La descripción, la información del artista, la carátula y el audio son opcionales. Puedes subir imágenes JPG, PNG o WebP de hasta 5 MB y audios MP3, M4A, OGG o WAV de hasta 20 MB."
       },
       {
         selector: "#save-song-button",
@@ -397,10 +426,21 @@
           const song = document.createElement("span");
           song.textContent = `♫ ${post.song}`;
 
-          const upvote = document.createElement("a");
-          upvote.href = `/upvote/${post.id}`;
+          const upvote = document.createElement("form");
+          upvote.method = "POST";
+          upvote.action = `/upvote/${post.id}`;
           upvote.style.cssText = "color: var(--arasaka-red); text-decoration: none;";
-          upvote.textContent = `▲ [${post.upvotes}]`;
+
+          const csrfInput = document.createElement("input");
+          csrfInput.type = "hidden";
+          csrfInput.name = "csrf_token";
+          csrfInput.value = csrfToken;
+
+          const upvoteButton = document.createElement("button");
+          upvoteButton.type = "submit";
+          upvoteButton.style.cssText = "padding: 2px 5px; font-size: 9px;";
+          upvoteButton.textContent = `▲ [${post.upvotes}]`;
+          upvote.append(csrfInput, upvoteButton);
 
           footer.append(song, upvote);
           article.append(byline, content, footer);

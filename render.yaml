@@ -11,5 +11,11 @@ services:
         generateValue: true
       - key: MODERATOR_PASSWORD
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: CLOUDINARY_URL
+        sync: false
+      - key: DATABASE_URL_REQUIRED
+        value: "true"
       - key: SESSION_COOKIE_SECURE
         value: "true"
